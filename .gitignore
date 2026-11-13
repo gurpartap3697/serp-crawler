@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Environment & secrets
+.env
+
+# Crawl output
+data/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

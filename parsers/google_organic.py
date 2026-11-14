@@ -6,8 +6,18 @@ anchors that have been stable for years:
 
     - the main results container `div#search`
     - each result's title lives in an `<h3>` inside the result's link `<a>`
-    - the destination URL is that ancestor `<a>`'s `href`
+    - the destination URL is that ancestor `<a>`'s `href`, or — when Google
+      serves an *encrypted* redirect (`/goto?url=…`, `/url?...&url=<blob>`)
+      whose target is not a plain URL — the visible `<cite>` breadcrumb
     - the snippet is the descriptive text in the surrounding result block
+
+As of 2025 Google often wraps result links in an encrypted `/goto?url=CAES…`
+redirect and mirrors the same opaque blob in the `ping` attribute, so the real
+destination is not directly present in the markup. In that case we recover the
+URL from the `<cite>` element (reduced to its origin, since the breadcrumb path
+uses `›` separators and is not a faithful path) and keep the full breadcrumb as
+`displayed_url`. When Google instead serves a clean `/url?q=` wrapper or a
+direct href, the full destination URL is used as-is.
 
 Google-internal links (search refinements, cached copies, image/maps tabs,
 account links) are filtered out so only genuine organic destinations remain.
@@ -16,6 +26,7 @@ account links) are filtered out so only genuine organic destinations remain.
 from __future__ import annotations
 
 import logging
+import re
 from urllib.parse import parse_qs, urlparse
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
@@ -39,11 +50,24 @@ _INTERNAL_MARKERS = (
     "translate.google",
 )
 
+# A bare domain like "runrepeat.com" or "www.example.co.uk".
+_DOMAIN_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$", re.IGNORECASE)
+# Metadata breadcrumbs that are not a URL (forum/review result cites).
+_NON_URL_CITE_RE = re.compile(r"comments|ago|votes|answers|reviews?\b", re.IGNORECASE)
+
+
+def _is_internal(url: str) -> bool:
+    lowered = url.lower()
+    return any(marker in lowered for marker in _INTERNAL_MARKERS)
+
 
 def _resolve_href(href: str | None) -> str | None:
-    """Return a clean external URL, or None if internal/unusable.
+    """Return a clean external URL from an href, or None if not recoverable.
 
-    Handles Google's `/url?q=<target>` redirect wrapper by extracting `q`.
+    Handles the classic `/url?q=<target>` / `/url?url=<target>` redirect wrapper
+    by extracting the target. Returns None for encrypted redirects (`/goto?…`,
+    or `/url?...&url=<opaque-blob>`) whose target is not a plain http(s) URL, and
+    for internal links — callers fall back to the `<cite>` in that case.
     """
     if not href:
         return None
@@ -51,19 +75,43 @@ def _resolve_href(href: str | None) -> str | None:
     if href.startswith("#") or href.startswith("javascript:"):
         return None
 
-    # Unwrap /url?q=... redirect links.
+    # Unwrap /url?q=... or /url?url=... redirect links.
     if href.startswith("/url?") or href.startswith("/url%3F"):
         qs = parse_qs(urlparse(href).query)
         target = (qs.get("q") or qs.get("url") or [None])[0]
         href = target or ""
 
     if not href.startswith("http://") and not href.startswith("https://"):
-        return None
-
-    lowered = href.lower()
-    if any(marker in lowered for marker in _INTERNAL_MARKERS):
+        return None  # encrypted blob / relative / unsupported scheme
+    if _is_internal(href):
         return None
     return href
+
+
+def _derive_url_from_cite(cite_text: str | None) -> str | None:
+    """Recover an origin URL (scheme://host) from a `<cite>` breadcrumb.
+
+    e.g. "https://runrepeat.com › guides › best-running-shoes" -> the origin
+    "https://runrepeat.com". The breadcrumb path (after the first `›`) is not a
+    faithful URL path, so we only trust the host.
+    """
+    if not cite_text:
+        return None
+    seg = cite_text.split("›")[0].split("·")[0].strip()
+    seg = re.sub(r"\s+", "", seg)
+    if not seg:
+        return None
+    if not seg.lower().startswith(("http://", "https://")):
+        if not _DOMAIN_RE.match(seg):
+            return None
+        seg = "https://" + seg
+    try:
+        parsed = urlparse(seg)
+    except ValueError:
+        return None
+    if not parsed.netloc or _is_internal(seg):
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def _ancestor_anchor(node: Node) -> Node | None:
@@ -73,6 +121,18 @@ def _ancestor_anchor(node: Node) -> Node | None:
         if current.tag == "a":
             return current
         current = current.parent
+    return None
+
+
+def _block_with_cite(anchor: Node, max_hops: int = 8) -> Node | None:
+    """Climb from the anchor to the nearest ancestor that contains a `<cite>`."""
+    node: Node | None = anchor
+    for _ in range(max_hops):
+        if node is None:
+            break
+        if node.css_first("cite") is not None:
+            return node
+        node = node.parent
     return None
 
 
@@ -99,16 +159,39 @@ def _result_block(anchor: Node, max_hops: int = 10) -> Node:
     return best
 
 
+def _pick_cite(block: Node | None) -> str | None:
+    """Pick the URL-like `<cite>` text from a result block, if any."""
+    if block is None:
+        return None
+    cites = block.css("cite")
+    for c in cites:
+        txt = c.text(separator=" ", strip=True)
+        head = txt.split("›")[0]
+        if re.search(r"\.[a-z]{2,}", txt, re.IGNORECASE) and not _NON_URL_CITE_RE.search(head):
+            return txt
+    return cites[0].text(separator=" ", strip=True) if cites else None
+
+
 def _extract_snippet(
-    block: Node, title: str, url: str, displayed: str | None
+    block: Node, title: str, url: str, cite_text: str | None, netloc: str | None
 ) -> str | None:
-    """Best-effort snippet: block text minus the title and the visible URL."""
+    """Best-effort snippet: block text minus the title, URL and cite breadcrumb.
+
+    The cite breadcrumb is stripped segment-by-segment (its `›`/`·`-separated
+    slugs) rather than as one exact string, since the block's whitespace does
+    not always match the cite node's.
+    """
     text = block.text(separator=" ", strip=True)
     if not text:
         return None
-    for noise in (title, url, displayed, "https://", "http://", "www."):
-        if noise:
-            text = text.replace(noise, " ")
+
+    tokens: list[str] = [title, url, cite_text, netloc, "https://", "http://", "www."]
+    if cite_text:
+        tokens.extend(seg.strip() for seg in re.split(r"[›·]", cite_text))
+    for token in tokens:
+        if token:
+            text = text.replace(token, " ")
+    text = text.replace("›", " ").replace("·", " ")
     text = " ".join(text.split())
     return text or None
 
@@ -136,13 +219,21 @@ def extract_organic(html: str) -> list[OrganicItem]:
         if anchor is None:
             continue
 
-        url = _resolve_href(anchor.attributes.get("href"))
-        if url is None or url in seen:
+        # Prefer the block that holds the <cite>; fall back to the structural
+        # single-result block for snippet scoping.
+        cite_block = _block_with_cite(anchor)
+        block = cite_block or _result_block(anchor)
+        cite_text = _pick_cite(cite_block)
+
+        # Clean href wins; otherwise recover the origin from the <cite>.
+        url = _resolve_href(anchor.attributes.get("href")) or _derive_url_from_cite(cite_text)
+        if url is None or url in seen or _is_internal(url):
             continue
 
-        block = _result_block(anchor)
-        displayed = urlparse(url).netloc or None
-        snippet = _extract_snippet(block, title, url, displayed)
+        netloc = urlparse(url).netloc or None
+        displayed = cite_text or netloc
+        snippet = _extract_snippet(block, title, url, cite_text, netloc)
+
 
         try:
             position += 1

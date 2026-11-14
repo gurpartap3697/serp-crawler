@@ -32,6 +32,31 @@ class SerpBlockedException(Exception):
 # DOM markers that indicate a block / CAPTCHA interstitial.
 _CAPTCHA_SELECTORS = ("#captcha-form", 'iframe[src*="recaptcha"]')
 
+# Button labels on Google's cookie-consent interstitial, privacy-preserving
+# choice first (reject non-essential), then accept as a fallback to proceed.
+_CONSENT_LABELS = ("Reject all", "Alle ablehnen", "Tout refuser", "Accept all", "Alle akzeptieren")
+
+
+async def _handle_consent(page) -> bool:
+    """Dismiss Google's cookie-consent interstitial if present.
+
+    Prefers 'Reject all'. Returns True if a consent button was clicked.
+    """
+    url = page.url or ""
+    if "consent." not in url and await page.locator('form[action*="consent"]').count() == 0:
+        return False
+    for label in _CONSENT_LABELS:
+        btn = page.get_by_role("button", name=label, exact=False)
+        try:
+            if await btn.count() > 0:
+                await btn.first.click()
+                await page.wait_for_load_state("domcontentloaded")
+                log.info("dismissed consent interstitial via %r", label)
+                return True
+        except Exception:  # noqa: BLE001 - try the next label
+            continue
+    return False
+
 
 async def _human_pause(settings: Settings) -> float:
     import asyncio
@@ -57,6 +82,25 @@ async def _detect_block(page, response: Response | None, task_id: str) -> None:
             raise SerpBlockedException("captcha_dom", task_id)
 
 
+async def warm_up_session(context: BrowserContext, settings: Settings) -> None:
+    """Prime a (persistent) context like a human before the first search.
+
+    Lands on the Google homepage, settles any consent interstitial, and dwells
+    briefly so trust cookies (NID/SOCS/consent) are set in the profile. Best
+    effort — failures here are non-fatal.
+    """
+    page = await context.new_page()
+    try:
+        await page.goto(settings.google_domain, wait_until="domcontentloaded")
+        await _handle_consent(page)
+        await _human_pause(settings)
+        log.info("warm-up complete: %s", page.url)
+    except Exception as exc:  # noqa: BLE001 - warm-up is best-effort
+        log.warning("warm-up failed (continuing): %s", exc)
+    finally:
+        await page.close()
+
+
 async def fetch_serp(
     context: BrowserContext,
     task: SearchTask,
@@ -74,6 +118,10 @@ async def fetch_serp(
             response = await page.goto(url, wait_until="domcontentloaded")
         except PWTimeoutError as exc:  # treat nav timeout as a soft block signal
             raise SerpBlockedException("nav_timeout", task.task_id) from exc
+
+        # Clear a cookie-consent interstitial if Google shows one.
+        if await _handle_consent(page):
+            await _human_pause(settings)
 
         # Human-like dwell + a small scroll to trigger lazy content.
         await _human_pause(settings)

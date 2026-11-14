@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     default_num: int = 10
     headless: bool = True
 
+    # --- Persistent (no-proxy) browser mode ---------------------------------
+    # Replicates a trusted real-browser session: a persistent profile keeps
+    # cookies/consent across runs, and a real Chrome channel gives an authentic
+    # fingerprint. Used by the --persistent path, not the proxy pipeline.
+    user_data_dir: Path = Path("data/browser_profile")
+    # "chrome" uses the installed Google Chrome; "" falls back to bundled Chromium.
+    browser_channel: str = "chrome"
+
     # --- Storage ------------------------------------------------------------
     data_dir: Path = Path("data")
     db_path: Path = Path("data/serp.db")
